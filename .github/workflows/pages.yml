@@ -1,0 +1,99 @@
+# Nettai's AI weights site (https://nettai.n1gp.net/nettai-ai/), built from
+# this repository's releases each time one is published. Each release, tagged
+# <line>-r<revision> (e.g. 0.30-r1) and made by `python -m nettai_ai.publish`,
+# attaches `nettai-ai.safetensors`. The site serves:
+#
+#   index.json                     each line's newest network: {"0.30": {"url": ..., "sha256": ...}}
+#   weights/<sha256>.safetensors   each published network, named by its SHA-256
+name: Pages
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  # A release runs on its tag, which may not deploy: run again on main.
+  on-main:
+    if: github.event_name == 'release'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - name: Run this workflow on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run pages.yml -R "${{ github.repository }}" --ref main
+
+  build:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pages: read
+    steps:
+      - name: Build the site from the releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$REPO/releases" --jq '.[] | select(.draft | not) | .tag_name' > tags.txt
+          BASE=$(gh api "repos/$REPO/pages" --jq .html_url)
+          case "$BASE" in https://*) ;; *) echo "the site's address isn't https: $BASE"; exit 1;; esac
+          export BASE
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, re, subprocess
+          repo = os.environ["REPO"]
+          base = os.environ["BASE"].rstrip("/")
+          site = pathlib.Path("site")
+          (site / "weights").mkdir(parents=True)
+          latest = {}
+          for tag in pathlib.Path("tags.txt").read_text().split():
+              m = re.fullmatch(r"(\d+\.\d+)-r([1-9]\d*)", tag)
+              if not m:
+                  print(f"skipping release {tag}: not <line>-r<revision>")
+                  continue
+              line, revision = m.group(1), int(m.group(2))
+              if line not in latest or revision > latest[line][0]:
+                  latest[line] = (revision, tag)
+          index = {}
+          for line in sorted(latest):
+              revision, tag = latest[line]
+              d = pathlib.Path("download") / tag
+              d.mkdir(parents=True)
+              subprocess.run(
+                  ["gh", "release", "download", tag, "-R", repo, "-p", "nettai-ai.safetensors", "-D", str(d)],
+                  check=True,
+              )
+              data = (d / "nettai-ai.safetensors").read_bytes()
+              sha = hashlib.sha256(data).hexdigest()
+              name = f"{sha}.safetensors"
+              (site / "weights" / name).write_bytes(data)
+              index[line] = {"url": f"{base}/weights/{name}", "sha256": sha}
+              print(f"{tag}: {sha}, {len(data):,} bytes")
+          (site / "index.json").write_text(json.dumps(index, indent=2) + "\n")
+          PY
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
